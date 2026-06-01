@@ -22,3 +22,32 @@ export const supabase = createClient(url || "https://placeholder.supabase.co", a
 });
 
 export const isSupabaseConfigured = !!url && !!anon;
+
+/**
+ * Raw Supabase project URL — used for keepalive fetch in beforeunload handlers
+ * where async SDK calls cannot complete before the page unloads.
+ */
+export const SUPABASE_REST_URL = url || "";
+
+/**
+ * Supabase anon (public) key — used as a fallback bearer token in keepalive
+ * fetches when the user JWT cannot be read synchronously from localStorage.
+ */
+export const SUPABASE_ANON_KEY = anon || "";
+
+/**
+ * Reads the active user's JWT synchronously from localStorage.
+ * Supabase v2 stores the serialised session under the `storageKey` configured
+ * in the client options ("revalida.supabase.auth"). Returns the anon key as a
+ * safe fallback so keepalive fetches always have a valid Authorization header.
+ */
+export function readJwtSync(): string {
+  try {
+    const raw = localStorage.getItem("revalida.supabase.auth");
+    if (!raw) return SUPABASE_ANON_KEY;
+    const parsed = JSON.parse(raw) as { access_token?: string } | null;
+    return parsed?.access_token || SUPABASE_ANON_KEY;
+  } catch {
+    return SUPABASE_ANON_KEY;
+  }
+}

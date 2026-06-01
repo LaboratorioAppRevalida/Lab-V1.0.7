@@ -40,7 +40,7 @@ export interface MultiplayerSessionRow {
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-const ACTIVE_STATUSES: MultiplayerSessionStatus[] = [
+export const ACTIVE_STATUSES: MultiplayerSessionStatus[] = [
   "invited",
   "roles_selection",
   "waiting_roles",
@@ -50,6 +50,15 @@ const ACTIVE_STATUSES: MultiplayerSessionStatus[] = [
   "paused_disconnect",
   "paused_manual",
 ];
+
+/** Terminal statuses — transitions into these are one-way. */
+const TERMINAL_STATUSES: MultiplayerSessionStatus[] = ["finished", "abandoned"];
+
+/** Statuses from which a pause is valid (must be actively running). */
+const PAUSABLE_STATUSES: MultiplayerSessionStatus[] = ["running"];
+
+/** Statuses from which a resume is valid. */
+const RESUMABLE_STATUSES: MultiplayerSessionStatus[] = ["paused_disconnect", "paused_manual"];
 
 const ORPHAN_MINUTES = 30;
 
@@ -124,6 +133,9 @@ export async function createOrGetMultiplayerSession(
 /**
  * Update arbitrary fields on a session.
  * Always bumps updated_at (handled by DB trigger).
+ *
+ * This is the unrestricted variant — callers that need atomic state-transition
+ * safety should use the purpose-built functions below instead.
  */
 export async function updateMultiplayerSession(
   sessionId: string,
@@ -190,61 +202,119 @@ export async function getActiveSessionForUser(
 
 /**
  * Mark a session as finished (normal encerramento).
+ *
+ * ATOMIC GUARD: The update only applies when the session is currently in an
+ * active (non-terminal) state. If both sides call this simultaneously, the
+ * second write targets 0 rows — preventing double-commit races. A session
+ * already "abandoned" is never accidentally overwritten with "finished".
  */
 export async function finishMultiplayerSession(
   sessionId: string,
   endedAt?: string,
 ): Promise<void> {
-  await updateMultiplayerSession(sessionId, {
-    status: "finished",
-    current_phase: "finished",
-    ended_at: endedAt ?? new Date().toISOString(),
-    host_connected: false,
-    guest_connected: false,
-  });
+  if (!isSupabaseConfigured || !sessionId) return;
+
+  const { error } = await supabase
+    .from("multiplayer_sessions")
+    .update({
+      status: "finished",
+      current_phase: "finished",
+      ended_at: endedAt ?? new Date().toISOString(),
+      host_connected: false,
+      guest_connected: false,
+    })
+    .eq("id", sessionId)
+    .in("status", ACTIVE_STATUSES); // ← only transitions from active states
+
+  if (error) {
+    console.warn("[multiplayerSessionService] finishMultiplayerSession error:", error.message);
+  }
 }
 
 /**
  * Mark a session as abandoned (exit without completing).
+ *
+ * ATOMIC GUARD: Only applies when the session is in an active state.
+ * Already-finished sessions are never downgraded to abandoned.
  */
 export async function abandonMultiplayerSession(sessionId: string): Promise<void> {
-  await updateMultiplayerSession(sessionId, {
-    status: "abandoned",
-    current_phase: "abandoned",
-    ended_at: new Date().toISOString(),
-  });
+  if (!isSupabaseConfigured || !sessionId) return;
+
+  const { error } = await supabase
+    .from("multiplayer_sessions")
+    .update({
+      status: "abandoned",
+      current_phase: "abandoned",
+      ended_at: new Date().toISOString(),
+    })
+    .eq("id", sessionId)
+    .in("status", ACTIVE_STATUSES); // ← only transitions from active states
+
+  if (error) {
+    console.warn("[multiplayerSessionService] abandonMultiplayerSession error:", error.message);
+  }
 }
 
 /**
  * Pause a running session (manual or due to disconnect).
  * Saves the authoritative remaining time so both sides recover without drift.
+ *
+ * ATOMIC GUARD: Only applies when the session is currently "running".
+ * Pausing an already-paused, finished, or abandoned session is a no-op.
  */
 export async function pauseSession(
   sessionId: string,
   remainingSeconds: number,
   mode: "paused_manual" | "paused_disconnect",
 ): Promise<boolean> {
-  return updateMultiplayerSession(sessionId, {
-    status: mode,
-    current_phase: mode,
-    timer_remaining_seconds: Math.max(0, Math.round(remainingSeconds)),
-    timer_started_at: null,
-  });
+  if (!isSupabaseConfigured || !sessionId) return false;
+
+  const { error } = await supabase
+    .from("multiplayer_sessions")
+    .update({
+      status: mode,
+      current_phase: mode,
+      timer_remaining_seconds: Math.max(0, Math.round(remainingSeconds)),
+      timer_started_at: null,
+    })
+    .eq("id", sessionId)
+    .in("status", PAUSABLE_STATUSES); // ← only pause a running session
+
+  if (error) {
+    console.warn("[multiplayerSessionService] pauseSession error:", error.message);
+    return false;
+  }
+  return true;
 }
 
 /**
  * Resume a paused session.
  * Sets timer_started_at = now() so both sides dead-reckon from the same origin.
  * Returns the ISO timestamp used, or null on failure.
+ *
+ * ATOMIC GUARD: Only applies when the session is in a paused state.
+ * Resuming a finished or running session is a no-op.
  */
 export async function resumeSession(sessionId: string): Promise<string | null> {
+  if (!isSupabaseConfigured || !sessionId) return null;
+
   const now = new Date().toISOString();
-  const ok = await updateMultiplayerSession(sessionId, {
-    status: "running",
-    current_phase: "running",
-    timer_started_at: now,
-  });
-  return ok ? now : null;
+
+  const { error } = await supabase
+    .from("multiplayer_sessions")
+    .update({
+      status: "running",
+      current_phase: "running",
+      timer_started_at: now,
+    })
+    .eq("id", sessionId)
+    .in("status", RESUMABLE_STATUSES); // ← only resume from a paused state
+
+  if (error) {
+    console.warn("[multiplayerSessionService] resumeSession error:", error.message);
+    return null;
+  }
+  return now;
 }
 
 /**
@@ -256,8 +326,11 @@ export async function cleanupOrphanSessions(userId: string): Promise<void> {
   const cutoff = new Date(Date.now() - ORPHAN_MINUTES * 60 * 1000).toISOString();
   void supabase
     .from("multiplayer_sessions")
-    .update({ status: "abandoned" })
+    .update({ status: "abandoned", current_phase: "abandoned" })
     .or(`host_user_id.eq.${userId},guest_user_id.eq.${userId}`)
     .in("status", ACTIVE_STATUSES)
     .lt("updated_at", cutoff);
 }
+
+// ── Re-export terminal status list for external consumers ────────────────────
+export { TERMINAL_STATUSES };

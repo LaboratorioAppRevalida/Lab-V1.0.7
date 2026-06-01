@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { SUPABASE_REST_URL, SUPABASE_ANON_KEY, readJwtSync } from "@/lib/supabase";
 import { toast } from "sonner";
 import { MOCK_USERS, type TrainingUser } from "@/lib/trainingData";
 import type { Checklist } from "@/lib/checklistStorage";
@@ -254,11 +255,14 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
   const profilesLoadedRef = useRef(false);
 
   // Carrega todos os perfis cadastrados uma vez por sessão autenticada.
+  // Uses profiles_public (security-barrier view) so only safe, non-sensitive
+  // columns are read — the direct profiles table is restricted to own-row after
+  // migration 012.
   useEffect(() => {
     if (!userId || !isSupabaseConfigured || profilesLoadedRef.current) return;
     profilesLoadedRef.current = true;
     supabase
-      .from("profiles")
+      .from("profiles_public")
       .select("id, name, display_name")
       .then(({ data }) => {
         if (data)
@@ -1598,6 +1602,79 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       if (guestSessionPollRef.current) window.clearTimeout(guestSessionPollRef.current);
     };
   }, []);
+
+  // ── Tab-close / hard-navigation cleanup ───────────────────────────────────
+  //
+  // Problem: when a user closes the tab or navigates away while a multiplayer
+  // session is active, the Supabase SDK's async calls are aborted by the browser
+  // before they complete. The DB row stays in "running" state for up to
+  // ORPHAN_MINUTES, leaving the partner locked in a paused-disconnect banner.
+  //
+  // Solution: register a `beforeunload` handler that sends a PATCH to the
+  // Supabase REST API using `fetch({ keepalive: true })`. Keepalive fetches
+  // survive page unload — the browser queues them at the OS network layer
+  // even after the JS context is destroyed.
+  //
+  // Transition rules:
+  //   running  → paused_disconnect  (partner can resume; timer state is saved)
+  //   any other active status → abandoned  (session was in setup; unrecoverable)
+  //
+  // The server-side atomic guard (status=not.in.(finished,abandoned)) prevents
+  // this write from overwriting a session that was already cleanly terminated.
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      const sid = activeSessionIdRef.current;
+      const s   = statusRef.current;
+      const pid = partnerIdRef.current;
+
+      // Only act on active real-partner multiplayer sessions
+      if (!sid || !isRealPartnerId(pid)) return;
+      if (s === "idle" || s === "ended") return;
+      if (!SUPABASE_REST_URL || !SUPABASE_ANON_KEY) return;
+
+      const isRunning = s === "running";
+      const newStatus = isRunning ? "paused_disconnect" : "abandoned";
+
+      const body: Record<string, unknown> = {
+        status: newStatus,
+        current_phase: newStatus,
+      };
+
+      if (isRunning) {
+        // Freeze authoritative remaining via dead-reckoning before the tick stops
+        let frozen = remainingSecRef.current;
+        if (timerBaseRef.current) {
+          const base = timerBaseRef.current;
+          const elapsed = Math.floor((Date.now() - base.startedAt) / 1000);
+          frozen = Math.max(0, base.remainingBase - elapsed);
+        }
+        body.timer_remaining_seconds = frozen;
+        body.timer_started_at = null;
+      } else {
+        body.ended_at = new Date().toISOString();
+      }
+
+      // Atomic server-side guard: skip rows already in a terminal state
+      const endpoint =
+        `${SUPABASE_REST_URL}/rest/v1/multiplayer_sessions` +
+        `?id=eq.${sid}&status=not.in.(finished,abandoned)`;
+
+      void fetch(endpoint, {
+        method: "PATCH",
+        keepalive: true,
+        headers: {
+          "Content-Type": "application/json",
+          "apikey": SUPABASE_ANON_KEY,
+          "Authorization": `Bearer ${readJwtSync()}`,
+          "Prefer": "return=minimal",
+        },
+        body: JSON.stringify(body),
+      });
+    };
+
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, []); // empty deps: handler reads only refs, never stale
 
   // ── Context value ──────────────────────────────────────────────────────────
 
