@@ -102,16 +102,29 @@ export async function deleteTitle(id: string): Promise<void> {
 // ── User Titles ───────────────────────────────────────────────────────────────
 
 /**
- * Desbloqueia um título para o usuário.
- * Usa ON CONFLICT DO NOTHING (ignora se já desbloqueado).
+ * Desbloqueia um título para o usuário via RPC segura.
+ *
+ * Post-migration 013: direct INSERT on user_titles is blocked by RLS for
+ * regular users. fn_unlock_title() is a SECURITY DEFINER function that
+ * validates unlock_level and event expiry server-side before inserting.
+ * Condition-based titles (JSONB) are validated client-side by the caller.
+ * Idempotent — duplicate unlocks are silenced.
  */
-export async function unlockTitle(userId: string, titleId: string): Promise<void> {
-  const { error } = await supabase
-    .from("user_titles")
-    .insert({ user_id: userId, title_id: titleId });
+export async function unlockTitle(
+  _userId: string,   // kept for call-site compat; RPC uses auth.uid()
+  titleId: string,
+): Promise<void> {
+  const { error } = await supabase.rpc("fn_unlock_title", {
+    p_title_id: titleId,
+  });
 
-  // Ignora violação de unicidade (23505 = unique_violation)
-  if (error && !String(error.code ?? "").startsWith("23505")) throw error;
+  if (error) {
+    const msg = error.message ?? "";
+    const isSilenced =
+      msg.includes("already") ||
+      String(error.code ?? "").startsWith("23505");
+    if (!isSilenced) throw error;
+  }
 }
 
 /**
@@ -171,24 +184,21 @@ export async function fetchEquippedTitlesByUserIds(
 }
 
 /**
- * Equipa o título selecionado para o usuário.
- * Desequipa todos os outros primeiro (transação segura com duas queries).
+ * Equipa o título selecionado para o usuário via RPC segura.
+ *
+ * Post-migration 013: direct UPDATE on user_titles is blocked by RLS for
+ * regular users. fn_equip_title() is a SECURITY DEFINER function that
+ * validates the user owns the title before atomically unequipping all and
+ * equipping the chosen one. Prevents equipping titles not legitimately owned.
  */
-export async function equipTitle(userId: string, titleId: string): Promise<void> {
-  // Desequipa todos
-  const { error: e1 } = await supabase
-    .from("user_titles")
-    .update({ is_equipped: false })
-    .eq("user_id", userId);
-  if (e1) throw e1;
-
-  // Equipa o selecionado
-  const { error: e2 } = await supabase
-    .from("user_titles")
-    .update({ is_equipped: true })
-    .eq("user_id", userId)
-    .eq("title_id", titleId);
-  if (e2) throw e2;
+export async function equipTitle(
+  _userId: string,   // kept for call-site compat; RPC uses auth.uid()
+  titleId: string,
+): Promise<void> {
+  const { error } = await supabase.rpc("fn_equip_title", {
+    p_title_id: titleId,
+  });
+  if (error) throw error;
 }
 
 /** Remove o título de um usuário (apenas admin). */

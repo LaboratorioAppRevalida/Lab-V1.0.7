@@ -95,20 +95,32 @@ export async function fetchUserAchievements(
 }
 
 /**
- * Desbloqueia uma medalha para o usuário.
- * Usa ON CONFLICT DO NOTHING (ignora se já desbloqueada).
- * Idêntico ao padrão de unlockTitle() em titleService.ts.
+ * Desbloqueia uma medalha para o usuário via RPC segura.
+ *
+ * Post-migration 013: direct INSERT on user_achievements is blocked by RLS
+ * for regular users. fn_unlock_achievement() is a SECURITY DEFINER function
+ * that validates criteria server-side (streak, sessions count, avg_rating)
+ * before inserting. Idempotent — already-unlocked achievements are silenced.
  */
 export async function unlockAchievement(
-  userId:        string,
+  _userId:       string,   // kept for call-site compat; RPC uses auth.uid()
   achievementId: string,
 ): Promise<void> {
-  const { error } = await supabase
-    .from("user_achievements")
-    .insert({ user_id: userId, achievement_id: achievementId });
+  const { error } = await supabase.rpc("fn_unlock_achievement", {
+    p_achievement_id: achievementId,
+  });
 
-  // 23505 = unique_violation — medalha já desbloqueada, silenciar
-  if (error && !String(error.code ?? "").startsWith("23505")) throw error;
+  // Silence idempotency errors: "criteria_not_met" is also silenced here because
+  // achievementEngine already pre-validated; the RPC error means the DB disagrees
+  // (e.g. stale streak cache) — not a hard failure, just skip.
+  if (error) {
+    const msg = error.message ?? "";
+    const isSilenced =
+      msg.includes("criteria_not_met") ||
+      msg.includes("already") ||
+      String(error.code ?? "").startsWith("23505");
+    if (!isSilenced) throw error;
+  }
 }
 
 /**

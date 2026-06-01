@@ -263,23 +263,31 @@ export async function fetchUserEventClaims(
 }
 
 /**
- * Registra o resgate de uma recompensa de evento.
- * A constraint UNIQUE(user_id, event_reward_id) evita duplicatas no DB.
- * Retorna "claimed" se novo, "already_claimed" se já existia (código 23505).
+ * Registra o resgate de uma recompensa de evento via RPC segura.
+ *
+ * Post-migration 013: direct INSERT on user_event_rewards is blocked by RLS
+ * for regular users. fn_claim_event_reward() is a SECURITY DEFINER function
+ * that validates the parent event is still active (not past end_date) before
+ * inserting — preventing post-event reward claims.
+ *
+ * Returns "claimed" if new, "already_claimed" if already registered (idempotent).
  */
 export async function claimEventReward(
-  userId: string,
+  _userId: string,      // kept for call-site compat; RPC uses auth.uid()
   eventRewardId: string,
 ): Promise<"claimed" | "already_claimed"> {
-  const { error } = await supabase
-    .from("user_event_rewards")
-    .insert({ user_id: userId, event_reward_id: eventRewardId });
+  const { data, error } = await supabase.rpc("fn_claim_event_reward", {
+    p_event_reward_id: eventRewardId,
+  });
 
   if (error) {
-    if (String(error.code ?? "").startsWith("23505")) return "already_claimed";
+    // Treat unique-violation surface as already_claimed (defensive)
+    if (String(error.code ?? "").startsWith("23505") || error.message?.includes("already"))
+      return "already_claimed";
     throw error;
   }
-  return "claimed";
+
+  return (data as "claimed" | "already_claimed") ?? "claimed";
 }
 
 // ── Event Missions (admin write) ──────────────────────────────────────────────
