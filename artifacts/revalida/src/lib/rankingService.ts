@@ -85,7 +85,7 @@ export async function fetchAreaRanking(area: string): Promise<AreaRankRow[]> {
 /** Ranking de Nível/XP — ordenado por xp_total (fonte oficial de XP de missões) */
 export async function fetchXpRanking(): Promise<XpRankRow[]> {
   const { data, error } = await supabase
-    .from("profiles")
+    .from("profiles_public")
     .select("id, name, xp_total, nivel")
     .gt("xp_total", 0)
     .order("xp_total", { ascending: false })
@@ -98,7 +98,7 @@ export async function fetchXpRanking(): Promise<XpRankRow[]> {
 /** Ranking de Constância — dias seguidos */
 export async function fetchStreakRanking(): Promise<StreakRankRow[]> {
   const { data, error } = await supabase
-    .from("profiles")
+    .from("profiles_public")
     .select("id, name, nivel, streak_atual")
     .gt("streak_atual", 0)
     .order("streak_atual", { ascending: false })
