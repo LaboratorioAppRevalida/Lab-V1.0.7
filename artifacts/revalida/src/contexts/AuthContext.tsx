@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from "react";
 import { toast } from "sonner";
+import type { RealtimeChannel } from "@supabase/supabase-js";
 import type { User as SupabaseUser } from "@supabase/supabase-js";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 import {
@@ -31,6 +32,7 @@ interface AuthContextType {
   isAuthenticated: boolean;
   isAdmin: boolean;
   isLoading: boolean;
+  isSuspended: boolean;
   login: (email: string, senha: string) => Promise<boolean>;
   register: (data: RegisterData) => Promise<boolean>;
   logout: () => Promise<void>;
@@ -149,11 +151,65 @@ async function updateStreakInDb(profile: Profile): Promise<Profile> {
   return (data as Profile) ?? profile;
 }
 
+// ─── Suspension Overlay ──────────────────────────────────────────────────────
+
+function SuspensionOverlay() {
+  return (
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 99999,
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        background: "linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%)",
+        color: "#f8fafc",
+        fontFamily: "system-ui, sans-serif",
+        textAlign: "center",
+        padding: "2rem",
+      }}
+    >
+      <div style={{ fontSize: "3.5rem", marginBottom: "1rem" }}>🚫</div>
+      <h1 style={{ fontSize: "1.75rem", fontWeight: 700, marginBottom: "0.5rem" }}>
+        Conta Suspensa
+      </h1>
+      <p style={{ fontSize: "1rem", color: "#94a3b8", maxWidth: 420, lineHeight: 1.6 }}>
+        Sua conta foi suspensa por violação dos termos de uso da plataforma Revalida.
+        Caso acredite que isso é um erro, entre em contato com o suporte.
+      </p>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [sbUser, setSbUser] = useState<SupabaseUser | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [profileNetworkError, setProfileNetworkError] = useState(false);
+  const [isSuspended, setIsSuspended] = useState(false);
+
+  // Holds the active Realtime channel so we can remove it on logout / user change
+  const suspensionChannelRef = useRef<RealtimeChannel | null>(null);
+
+  // ── Teardown helper ────────────────────────────────────────────────────────
+  const removeSuspensionChannel = useCallback(() => {
+    if (suspensionChannelRef.current) {
+      supabase.removeChannel(suspensionChannelRef.current).catch(() => {});
+      suspensionChannelRef.current = null;
+    }
+  }, []);
+
+  // ── Core sign-out (also used by the suspension handler) ───────────────────
+  const performSignOut = useCallback(async () => {
+    removeSuspensionChannel();
+    await supabase.auth.signOut();
+    setSbUser(null);
+    setProfile(null);
+  }, [removeSuspensionChannel]);
 
   const loadProfile = useCallback(async (u: SupabaseUser): Promise<Profile | null> => {
     setProfileNetworkError(false);
@@ -165,6 +221,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (p) {
+        // Guard: if the user is already suspended on load, block immediately
+        if (p.is_suspended) {
+          setIsSuspended(true);
+          await performSignOut();
+          return null;
+        }
+
         p = await updateStreakInDb(p);
         setProfile(p);
         return p;
@@ -176,8 +239,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setProfileNetworkError(true);
       return null;
     }
-  }, []);
+  }, [performSignOut]);
 
+  // ── Realtime suspension watcher ───────────────────────────────────────────
+  useEffect(() => {
+    if (!isSupabaseConfigured || !sbUser) {
+      removeSuspensionChannel();
+      return;
+    }
+
+    // Tear down any existing channel from a previous session before creating a new one
+    removeSuspensionChannel();
+
+    const channel = supabase
+      .channel(`profile-suspension:${sbUser.id}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "profiles",
+          filter: `id=eq.${sbUser.id}`,
+        },
+        async (payload) => {
+          const updated = payload.new as Partial<Profile>;
+          if (updated.is_suspended === true) {
+            if (import.meta.env.DEV) console.warn("[Auth] conta suspensa via Realtime — encerrando sessão");
+            setIsSuspended(true);
+            await performSignOut();
+          }
+        },
+      )
+      .subscribe();
+
+    suspensionChannelRef.current = channel;
+
+    return () => {
+      removeSuspensionChannel();
+    };
+  }, [sbUser, performSignOut, removeSuspensionChannel]);
+
+  // ── Bootstrap ─────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!isSupabaseConfigured) {
       setIsLoading(false);
@@ -207,6 +309,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSbUser(u);
       if (!u) {
         setProfile(null);
+        setIsSuspended(false);
       }
     });
 
@@ -235,6 +338,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const u = data.session.user;
     setSbUser(u);
     const p = await loadProfile(u);
+    if (!p) return false; // suspended users are blocked inside loadProfile
     const nome = p?.display_name || p?.name.split(" ")[0] || u.email?.split("@")[0] || "Doutor";
     toast.success(`Bem-vindo de volta, ${nome}!`);
     return true;
@@ -279,9 +383,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
-    await supabase.auth.signOut();
-    setSbUser(null);
-    setProfile(null);
+    await performSignOut();
+    setIsSuspended(false);
   };
 
   const reloadProfile = useCallback(async () => {
@@ -313,6 +416,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     isAuthenticated,
     isAdmin,
     isLoading,
+    isSuspended,
     login,
     register,
     logout,
@@ -321,7 +425,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     profileNetworkError,
   };
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return (
+    <AuthContext.Provider value={value}>
+      {isSuspended ? <SuspensionOverlay /> : children}
+    </AuthContext.Provider>
+  );
 }
 
 export const useAuth = () => {
