@@ -13,44 +13,44 @@ import {
 } from "lucide-react";
 import { useLocation } from "wouter";
 import { useTraining } from "@/contexts/TrainingContext";
-import { type Checklist } from "@/lib/checklistStorage";
-import { listAllChecklists } from "@/lib/checklistService";
+import { type ChecklistSummary } from "@/lib/checklistStorage";
+import { listChecklistCatalog } from "@/lib/checklistService";
 import { QUICK_AREAS, type QuickArea } from "@/lib/trainingData";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 
 export default function PacienteConfig() {
-  const { partnerName, role, status, sessionSync, setStationConfig, startStation, connectionState, hasNetworkError, retryLoad } =
-    useTraining();
+  const {
+    partnerName, role, status, sessionSync, setStationConfig, startStation,
+    connectionState, hasNetworkError, retryLoad, hydrateStation,
+  } = useTraining();
   const [, setLocation] = useLocation();
 
   const [tempo, setTempo] = useState<8 | 9 | 10 | null>(null);
   const [area, setArea] = useState<QuickArea | null>(null);
   const [checklistId, setChecklistId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const [allChecklists, setAllChecklists] = useState<Checklist[]>([]);
+  const [allChecklists, setAllChecklists] = useState<ChecklistSummary[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
 
-  // Sessão real quando o partnerId não é um id mock (u-xxx)
   const isRealSession = !!sessionSync.partnerId;
 
   useEffect(() => {
     setIsLoading(true);
-    listAllChecklists()
+    listChecklistCatalog()
       .then(setAllChecklists)
       .catch((e) => console.warn("[PacienteConfig] loadChecklists error:", e))
       .finally(() => setIsLoading(false));
   }, []);
 
-  // Aguarda recovery antes de redirecionar
   useEffect(() => {
     if ((status === "idle" || role !== "paciente") && connectionState !== "restoring_session") {
       setLocation("/treino");
     }
   }, [status, role, connectionState, setLocation]);
 
-  // Sessão real: após confirmar, status muda para "waiting" → redireciona para espera
   useEffect(() => {
     if (status === "waiting") {
       setLocation("/treino/espera");
@@ -73,27 +73,36 @@ export default function PacienteConfig() {
     return list;
   }, [allChecklists, area, search]);
 
-  const canConfirm = !!tempo && !!checklistId;
+  const canConfirm = !!tempo && !!checklistId && !isStarting;
 
-  const handleConfirm = () => {
-    if (!canConfirm) return;
+  const handleConfirm = async () => {
+    if (!tempo || !checklistId) return;
+    setIsStarting(true);
+    try {
+      // Fetch and cache full station details before starting.
+      // Heavy exam content only enters the browser at this exact moment —
+      // after the paciente has committed to the station configuration.
+      const detail = await hydrateStation(checklistId);
+      if (!detail) {
+        setIsStarting(false);
+        return;
+      }
 
-    if (isRealSession) {
-      // Sessão real: transmite configuração ao médico e entra em espera
-      // setStationConfig já gerencia o status="waiting" e o broadcast
-      setStationConfig({ tempoMin: tempo!, checklistId: checklistId! });
-      // Navegação para /treino/espera acontece via useEffect que observa status==="waiting"
-    } else {
-      // Sessão mock: comportamento original — configura + inicia + navega
-      setStationConfig({ tempoMin: tempo!, checklistId: checklistId! });
-      startStation();
-      setLocation("/treino/estacao");
+      if (isRealSession) {
+        setStationConfig({ tempoMin: tempo, checklistId });
+        // Navigation to /treino/espera happens via useEffect watching status==="waiting"
+      } else {
+        setStationConfig({ tempoMin: tempo, checklistId });
+        startStation();
+        setLocation("/treino/estacao");
+      }
+    } catch {
+      setIsStarting(false);
     }
   };
 
   const confirmLabel = isRealSession ? "Confirmar configuração" : "Confirmar e iniciar estação";
 
-  // Bloquear render e redirects enquanto o recovery ainda não concluiu
   if (connectionState === "restoring_session") {
     return (
       <div className="min-h-[100dvh] flex items-center justify-center bg-background">
@@ -279,7 +288,7 @@ export default function PacienteConfig() {
                                   <span className="opacity-70">· {c.subarea}</span>
                                 )}
                                 <span className="opacity-70">
-                                  · {c.pepBlocks.length} itens PEP
+                                  · {c.pepBlockCount} itens PEP
                                 </span>
                               </div>
                             </div>
@@ -308,8 +317,17 @@ export default function PacienteConfig() {
             onClick={handleConfirm}
             className="w-full h-14 rounded-2xl text-base gradient-primary text-white border-0 disabled:opacity-50 disabled:cursor-not-allowed glow-primary"
           >
-            {confirmLabel}
-            <ArrowRight className="w-5 h-5 ml-2" />
+            {isStarting ? (
+              <>
+                <Loader2 className="w-5 h-5 mr-2 animate-spin" />
+                Carregando estação…
+              </>
+            ) : (
+              <>
+                {confirmLabel}
+                <ArrowRight className="w-5 h-5 ml-2" />
+              </>
+            )}
           </Button>
         </div>
       </div>

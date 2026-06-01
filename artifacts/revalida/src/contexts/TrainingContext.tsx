@@ -10,8 +10,11 @@ import {
 import { SUPABASE_REST_URL, SUPABASE_ANON_KEY, readJwtSync } from "@/lib/supabase";
 import { toast } from "sonner";
 import { MOCK_USERS, type TrainingUser } from "@/lib/trainingData";
-import type { Checklist } from "@/lib/checklistStorage";
-import { listAllChecklists } from "@/lib/checklistService";
+import type { Checklist, ChecklistSummary } from "@/lib/checklistStorage";
+import {
+  listChecklistCatalog,
+  fetchChecklistDetailsForTraining,
+} from "@/lib/checklistService";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 import { fetchSessions, saveSession } from "@/lib/sessionService";
 import { useAuth } from "@/contexts/AuthContext";
@@ -156,6 +159,14 @@ type TrainingState = {
   repeatStation: (checklistId: string, role: Role, tempoMin: 8 | 9 | 10) => boolean;
 
   getActiveChecklist: () => Checklist | null;
+
+  /**
+   * Fetches and caches the full station dataset for the given checklist ID.
+   * Must be called (and awaited) before startSoloStation / setStationConfig
+   * so that getActiveChecklist() is populated when the station screen mounts.
+   * Returns the full Checklist or null if not found.
+   */
+  hydrateStation: (id: string) => Promise<Checklist | null>;
 };
 
 const TrainingCtx = createContext<TrainingState | null>(null);
@@ -225,17 +236,24 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
   const [mockOutgoingInviteName, setMockOutgoingInviteName] = useState<string | null>(null);
   const outgoingInviteName = realtimeState.outgoingInviteTargetName ?? mockOutgoingInviteName;
 
-  // ── Checklist cache ──
-  const checklistCacheRef = useRef<Checklist[]>([]);
-  const [checklistCache, setChecklistCache] = useState<Checklist[]>([]);
+  // ── Checklist catalog cache (lightweight summaries for listing/filtering) ──
+  const checklistCacheRef = useRef<ChecklistSummary[]>([]);
+  const [checklistCache, setChecklistCache] = useState<ChecklistSummary[]>([]);
 
   useEffect(() => {
     checklistCacheRef.current = checklistCache;
   }, [checklistCache]);
 
+  // Full station details, keyed by checklist ID.
+  // Populated by hydrateStation() when the user confirms station selection.
+  // getActiveChecklist() reads exclusively from this map so heavy exam content
+  // (case scenarios, actor scripts, PEP texts) is never present in memory
+  // until training is actively running.
+  const checklistDetailMapRef = useRef<Map<string, Checklist>>(new Map());
+
   useEffect(() => {
     if (!userId || !isSupabaseConfigured) return;
-    listAllChecklists()
+    listChecklistCatalog()
       .then((data) => {
         setChecklistCache(data);
         setHasNetworkError(false);
@@ -1084,7 +1102,7 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
     if (!userId || !isSupabaseConfigured) return;
     setHasNetworkError(false);
     await loadHistory(userId);
-    listAllChecklists()
+    listChecklistCatalog()
       .then((data) => {
         setChecklistCache(data);
       })
@@ -1107,8 +1125,24 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
 
   const getActiveChecklist = (): Checklist | null => {
     if (!config) return null;
-    return checklistCacheRef.current.find((c) => c.id === config.checklistId) ?? null;
+    return checklistDetailMapRef.current.get(config.checklistId) ?? null;
   };
+
+  /**
+   * Fetches and caches the full station dataset for a given checklist ID.
+   *
+   * Call and await this BEFORE startSoloStation / setStationConfig so that
+   * getActiveChecklist() is populated when the station screen mounts. Subsequent
+   * calls for the same ID are instant (served from the in-memory detail map).
+   */
+  const hydrateStation = useCallback(async (id: string): Promise<Checklist | null> => {
+    const cached = checklistDetailMapRef.current.get(id);
+    if (cached) return cached;
+
+    const detail = await fetchChecklistDetailsForTraining(id);
+    if (detail) checklistDetailMapRef.current.set(id, detail);
+    return detail;
+  }, []);
 
   // ── Recovery route helper ──────────────────────────────────────────────────
 
@@ -1223,6 +1257,11 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
           const pick = latest[Math.floor(Math.random() * latest.length)];
           const tempos: (8 | 9 | 10)[] = [8, 9, 10];
           const tempo = tempos[Math.floor(Math.random() * tempos.length)];
+          // Pre-load full details so getActiveChecklist() is populated
+          // when the doctor initiates (fire-and-forget; 4-8s head start).
+          void fetchChecklistDetailsForTraining(pick.id).then((d) => {
+            if (d) checklistDetailMapRef.current.set(pick.id, d);
+          });
           setConfig({ checklistId: pick.id, tempoMin: tempo });
         }, partnerSetupDelay);
       }
@@ -1370,8 +1409,12 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
   };
 
   const repeatStation = (checklistId: string, chosenRole: Role, tempoMin: 8 | 9 | 10): boolean => {
-    const cl = checklistCacheRef.current.find((c) => c.id === checklistId);
-    if (!cl) return false;
+    // Detail map is populated from the original session; fall back to summary list
+    // as existence check if the page was refreshed between sessions.
+    const exists =
+      checklistDetailMapRef.current.has(checklistId) ||
+      checklistCacheRef.current.some((c) => c.id === checklistId);
+    if (!exists) return false;
 
     if (tickRef.current) {
       window.clearInterval(tickRef.current);
@@ -1729,6 +1772,7 @@ export function TrainingProvider({ children }: { children: React.ReactNode }) {
       exitTraining,
       repeatStation,
       getActiveChecklist,
+      hydrateStation,
       pauseStation,
       resumeStation,
       pausedByName,

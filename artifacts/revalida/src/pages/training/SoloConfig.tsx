@@ -11,15 +11,15 @@ import {
 } from "lucide-react";
 import { useLocation } from "wouter";
 import { useTraining, type Role } from "@/contexts/TrainingContext";
-import { type Checklist } from "@/lib/checklistStorage";
-import { listAllChecklists } from "@/lib/checklistService";
+import { type ChecklistSummary } from "@/lib/checklistStorage";
+import { listChecklistCatalog } from "@/lib/checklistService";
 import { QUICK_AREAS, type QuickArea } from "@/lib/trainingData";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 
 export default function SoloConfig() {
-  const { status, isSolo, startSoloStation, exitTraining } = useTraining();
+  const { status, isSolo, startSoloStation, exitTraining, hydrateStation } = useTraining();
   const [, setLocation] = useLocation();
 
   const [role, setRole] = useState<Role>("medico");
@@ -27,8 +27,9 @@ export default function SoloConfig() {
   const [area, setArea] = useState<QuickArea | null>(null);
   const [checklistId, setChecklistId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const [allChecklists, setAllChecklists] = useState<Checklist[]>([]);
+  const [allChecklists, setAllChecklists] = useState<ChecklistSummary[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [isStarting, setIsStarting] = useState(false);
 
   useEffect(() => {
     if (status === "idle" || !isSolo) {
@@ -38,7 +39,7 @@ export default function SoloConfig() {
 
   useEffect(() => {
     setIsLoading(true);
-    listAllChecklists()
+    listChecklistCatalog()
       .then(setAllChecklists)
       .catch(() => {})
       .finally(() => setIsLoading(false));
@@ -59,12 +60,26 @@ export default function SoloConfig() {
     return list;
   }, [allChecklists, area, search]);
 
-  const canConfirm = !!tempo && !!checklistId;
+  const canConfirm = !!tempo && !!checklistId && !isStarting;
 
-  const handleConfirm = () => {
-    if (!canConfirm) return;
-    startSoloStation({ tempoMin: tempo!, checklistId: checklistId! }, role);
-    setLocation("/treino/estacao");
+  const handleConfirm = async () => {
+    if (!tempo || !checklistId) return;
+    setIsStarting(true);
+    try {
+      // Fetch and cache full station details before starting.
+      // This is the only moment exam content (actor scripts, PEP texts,
+      // case scenario) enters the browser — after the user has already
+      // committed to the station and the countdown is about to begin.
+      const detail = await hydrateStation(checklistId);
+      if (!detail) {
+        setIsStarting(false);
+        return;
+      }
+      startSoloStation({ tempoMin: tempo, checklistId }, role);
+      setLocation("/treino/estacao");
+    } catch {
+      setIsStarting(false);
+    }
   };
 
   return (
@@ -213,7 +228,7 @@ export default function SoloConfig() {
                                   <span className="opacity-70">· {c.subarea}</span>
                                 )}
                                 <span className="opacity-70">
-                                  · {c.pepBlocks.length} itens PEP
+                                  · {c.pepBlockCount} itens PEP
                                 </span>
                               </div>
                             </div>
@@ -242,8 +257,17 @@ export default function SoloConfig() {
             onClick={handleConfirm}
             className="w-full h-14 rounded-2xl text-base gradient-primary text-white border-0 disabled:opacity-50 disabled:cursor-not-allowed glow-primary"
           >
-            Iniciar estação solo
-            <ArrowRight className="w-5 h-5 ml-2" />
+            {isStarting ? (
+              <>
+                <Loader2 className="w-5 h-5 mr-2 animate-spin" />
+                Carregando estação…
+              </>
+            ) : (
+              <>
+                Iniciar estação solo
+                <ArrowRight className="w-5 h-5 ml-2" />
+              </>
+            )}
           </Button>
         </div>
       </div>
